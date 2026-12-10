@@ -4,6 +4,7 @@ on:
   schedule:
     - cron: '0 2 * * *'
       timezone: Asia/Singapore
+  workflow_dispatch:
 
 permissions:
   id-token: write
