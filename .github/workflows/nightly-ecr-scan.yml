@@ -21,6 +21,7 @@ jobs:
           aws-region: ${{ secrets.AWS_REGION }}
 
       - name: Scan latest tags
+        id: scan
         shell: bash
         env:
           ACCOUNT_ID: ${{ secrets.ACCOUNT_ID }}
@@ -52,7 +53,7 @@ jobs:
 
           registry="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
           config_dir=$(mktemp -d "$RUNNER_TEMP/trivy-ecr.XXXXXX")
-          trap 'rm -rf -- "$config_dir"' EXIT
+          printf 'config_dir=%s\n' "$config_dir" >> "$GITHUB_OUTPUT"
           mkdir -p "$RUNNER_TEMP/trivy-cache"
 
           aws ecr get-login-password --region "$AWS_REGION" |
@@ -73,3 +74,12 @@ jobs:
           	echo '::endgroup::'
           done
           exit "$status"
+
+      - name: Clean up Docker registry credentials
+        if: ${{ always() && steps.scan.outputs.config_dir != '' }}
+        shell: bash
+        env:
+          CONFIG_DIR: ${{ steps.scan.outputs.config_dir }}
+        run: |
+          rm -f -- "$CONFIG_DIR/config.json"
+          rmdir -- "$CONFIG_DIR"
