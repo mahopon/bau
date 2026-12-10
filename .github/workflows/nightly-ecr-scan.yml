@@ -1,0 +1,74 @@
+name: Nightly ECR vulnerability scan
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+      timezone: Asia/Singapore
+
+permissions:
+  id-token: write
+
+jobs:
+  scan:
+    name: Scan ECR images with Trivy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Assume AWS role with OIDC
+        uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: ${{ secrets.ROLE_ARN }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Scan latest tags
+        shell: bash
+        env:
+          ACCOUNT_ID: ${{ secrets.ACCOUNT_ID }}
+          ECR_REPOSITORIES: ${{ vars.ECR_REPOSITORIES }}
+          TRIVY_IMAGE: aquasec/trivy:0.77.0
+        run: |
+          : "${ACCOUNT_ID:?Set the ACCOUNT_ID secret}"
+          : "${AWS_REGION:?Set the AWS_REGION secret}"
+          : "${ECR_REPOSITORIES:?Set the ECR_REPOSITORIES variable}"
+
+          if [[ $ECR_REPOSITORIES == *$'\n'* ]]; then
+          	echo '::error::Set ECR_REPOSITORIES to a single line of comma-separated names.'
+          	exit 1
+          fi
+
+          # The sentinel preserves empty entries, including a trailing comma.
+          IFS=, read -r -a repositories <<< "$ECR_REPOSITORIES,END"
+          unset 'repositories[${#repositories[@]}-1]'
+          for index in "${!repositories[@]}"; do
+          	repository="${repositories[index]}"
+          	repository="${repository#"${repository%%[![:space:]]*}"}"
+          	repository="${repository%"${repository##*[![:space:]]}"}"
+          	if [[ ! $repository =~ ^[a-z0-9]+([._-]+[a-z0-9]+)*(/[a-z0-9]+([._-]+[a-z0-9]+)*)*$ ]]; then
+          		echo '::error::ECR_REPOSITORIES must contain comma-separated repository names without registry prefixes or tags.'
+          		exit 1
+          	fi
+          	repositories[index]="$repository"
+          done
+
+          registry="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+          config_dir=$(mktemp -d "$RUNNER_TEMP/trivy-ecr.XXXXXX")
+          trap 'rm -rf -- "$config_dir"' EXIT
+          mkdir -p "$RUNNER_TEMP/trivy-cache"
+
+          aws ecr get-login-password --region "$AWS_REGION" |
+          	docker run --rm -i --volume "$config_dir:/config" --env DOCKER_CONFIG=/config \
+          		"$TRIVY_IMAGE" registry login --username AWS --password-stdin "$registry"
+
+          status=0
+          for repository in "${repositories[@]}"; do
+          	image="$registry/$repository:latest"
+          	echo "::group::Scan $image"
+          	if ! docker run --rm --volume "$config_dir:/config:ro" --env DOCKER_CONFIG=/config \
+          		--volume "$RUNNER_TEMP/trivy-cache:/root/.cache/trivy" \
+          		"$TRIVY_IMAGE" image --image-src remote --scanners vuln \
+          		--severity HIGH,CRITICAL --exit-code 1 "$image"; then
+          		echo "::error::Trivy reported findings or a scan error for $image"
+          		status=1
+          	fi
+          	echo '::endgroup::'
+          done
+          exit "$status"
